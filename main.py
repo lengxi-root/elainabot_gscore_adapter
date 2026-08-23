@@ -28,7 +28,7 @@ __plugin_meta__ = {
     "name": "ElainaBot 早柚适配器",
     "author": "MortalCat",
     "description": "一个适用于ElainaBot的GScore适配器 ",
-    "version": "1.1.5",
+    "version": "1.1.6",
     "license": "MIT",
 }
 
@@ -779,7 +779,7 @@ async def _event_to_content(event, config: Dict[str, Any], bot_info: Dict[str, A
         for image_url in _extract_msg_element_image_urls(elements):
             _append_unique_image(content, seen_image_urls, image_url)
 
-    if str(getattr(event, "message_reference_id", "") or "").strip():
+    if getattr(event, "message_type", None) == 103 and str(getattr(event, "message_reference_id", "") or "").strip():
         content.extend(_build_reference_content(event, seen_image_urls))
     elif node_items:
         content.append(Message("node", node_items))
@@ -813,9 +813,11 @@ def _extract_reference_text(elements: Any) -> str:
     for element in elements if isinstance(elements, list) else []:
         if not isinstance(element, dict):
             continue
-        value = element.get("content") or element.get("text") or ""
+        value = element.get("content") or ""
         if isinstance(value, str) and value.strip():
-            texts.append(_normalize_reference_text(value))
+            normalized = _normalize_reference_text(value)
+            if normalized:
+                texts.append(normalized)
     return "\n".join(texts)
 
 
