@@ -17,6 +17,7 @@ import core.plugin.context as _ctx_mod
 from core.base.config import cfg as global_config
 from core.base.logger import PLUGIN, get_logger, report_error
 from core.message._http import MSG_TYPE_MARKDOWN
+from core.message.event import Event
 from core.message.response import extract_message_id, extract_reference_id
 from core.plugin.decorators import handler, interceptor, on_load, on_unload
 from core.plugin.web_pages import register_page, register_route, unregister_page, unregister_route
@@ -28,7 +29,7 @@ __plugin_meta__ = {
     "name": "ElainaBot 早柚适配器",
     "author": "MortalCat",
     "description": "一个适用于ElainaBot的GScore适配器 ",
-    "version": "1.1.6",
+    "version": "1.2.0",
     "license": "MIT",
 }
 
@@ -741,22 +742,40 @@ async def _event_to_receive(event) -> Optional[MessageReceive]:
     )
 
 
+def _extract_card_message(event) -> Optional[Message]:
+    """把 QQ 官方机器人事件的 ark_data 转成 GScore 的 card 段。
+
+    与官方 msg_type=8 的 card 对象同构: {"type": ark_type, "content": ark_data.fields}
+    """
+    ark = getattr(event, "ark_data", None)
+    if not isinstance(ark, dict):
+        return None
+    fields = ark.get("fields")
+    if not isinstance(fields, dict) or not fields:
+        return None
+    return Message("card", {"type": str(ark.get("ark_type") or "tuwen"), "content": fields})
+
+
 async def _event_to_content(event, config: Dict[str, Any], bot_info: Dict[str, Any]) -> List[Message]:
     content: List[Message] = []
     seen_image_urls: set[str] = set()
     raw_text = event.content if event.content is not None else event.raw_content
-    text_node_items = _extract_associated_node_items(raw_text)
+    card = _extract_card_message(event)
 
     for mention in getattr(event, "mentions", None) or []:
         _append_mention_content(content, mention)
 
-    text = raw_text
-    text, inline_image_urls = _extract_inline_attachment_images(text)
-
-    if text_node_items:
-        content.append(Message("node", text_node_items))
-    elif text:
-        content.append(Message("text", str(text)))
+    if card is not None:
+        # 卡片消息正文为空, 直接以 card 段上报
+        content.append(card)
+        text, inline_image_urls, text_node_items = "", [], []
+    else:
+        text_node_items = _extract_associated_node_items(raw_text)
+        text, inline_image_urls = _extract_inline_attachment_images(raw_text)
+        if text_node_items:
+            content.append(Message("node", text_node_items))
+        elif text:
+            content.append(Message("text", str(text)))
 
     for image_url in inline_image_urls:
         _append_unique_image(content, seen_image_urls, image_url)
@@ -968,6 +987,8 @@ def _format_node_preview(items: List[Message]) -> str:
             lines.append("[视频]")
         elif item.type == "file":
             lines.append("[文件]")
+        elif item.type == "card":
+            lines.append("[卡片]")
         index += 1
     return "\n".join(line for line in lines if line)
 
@@ -1224,6 +1245,16 @@ async def _send_to_elaina(msg: MessageSend):
     parts = split_send_content(msg.content)
     recall_ids: List[str] = []
 
+    card = parts["card"]
+    if card and not _is_tuwen_card(card):
+        log.warning(
+            "非 tuwen 卡片已丢弃: type=%s target=%s/%s",
+            card.get("type") if isinstance(card, dict) else type(card).__name__,
+            msg.target_type,
+            msg.target_id,
+        )
+        return None
+
     log.debug(
         "收到 GsCore 下发: bot_id=%s target=%s/%s msg_id=%s event_cached=%s content_types=%s",
         msg.bot_id,
@@ -1267,7 +1298,10 @@ async def _send_with_event(event, msg: MessageSend, parts: Dict[str, Any]):
     response = None
     reply_kwargs = _build_reply_kwargs(parts)
 
-    if parts["image"]:
+    if _is_tuwen_card(parts["card"]):
+        log.info("通过原始 event 回复卡片: target=%s/%s", msg.target_type, msg.target_id)
+        response = await event.reply_card("tuwen", parts["card"].get("content") or {}, text)
+    elif parts["image"]:
         markdown = await _compose_ordered_markdown(parts, event=event)
         if markdown:
             log.info("通过原始 event 回复图床 Markdown 图片: target=%s/%s", msg.target_type, msg.target_id)
@@ -1314,8 +1348,11 @@ async def _send_with_sender(msg: MessageSend, parts: Dict[str, Any]):
         return None
     text = _compose_text(parts)
     reply_kwargs = _build_reply_kwargs(parts)
+    card = parts["card"] if _is_tuwen_card(parts["card"]) else None
 
     if msg.target_type == "group":
+        if card:
+            return await _send_card_with_sender(sender, msg, parts, "group")
         if parts["image"]:
             markdown = await _compose_ordered_markdown(parts, sender=sender)
             if markdown:
@@ -1332,6 +1369,8 @@ async def _send_with_sender(msg: MessageSend, parts: Dict[str, Any]):
         log.info("通过 sender 主动发送群文本: target_id=%s", msg.target_id)
         return await sender.send_to_group(msg.target_id, text or " ", **reply_kwargs)
     if msg.target_type == "direct":
+        if card:
+            return await _send_card_with_sender(sender, msg, parts, "direct")
         if parts["image"]:
             markdown = await _compose_ordered_markdown(parts, sender=sender)
             if markdown:
@@ -1350,6 +1389,35 @@ async def _send_with_sender(msg: MessageSend, parts: Dict[str, Any]):
     if msg.target_type in {"channel", "sub_channel"}:
         return await sender.send_to_channel(msg.target_id, text or " ", **reply_kwargs)
     return None
+
+
+def _is_tuwen_card(card: Any) -> bool:
+    return isinstance(card, dict) and str(card.get("type") or "") == "tuwen"
+
+
+def _build_card_event(target_type: str, target_id: str) -> Event:
+    event = Event()
+    if target_type == "direct":
+        event.event_type = "C2C_MESSAGE_CREATE"
+        event.user_id = target_id
+        event.raw_user_id = target_id
+        event.is_direct = True
+    else:
+        event.event_type = "GROUP_AT_MESSAGE_CREATE"
+        event.group_id = target_id
+        event.is_group = True
+    return event
+
+
+async def _send_card_with_sender(sender, msg: MessageSend, parts: Dict[str, Any], target_type: str):
+    """主动发送 tuwen 卡片, 走框架 reply_card"""
+    log.info("通过 sender 主动发送卡片: target=%s/%s", target_type, msg.target_id)
+    return await sender.reply_card(
+        _build_card_event(target_type, msg.target_id),
+        "tuwen",
+        parts["card"].get("content") or {},
+        _compose_text(parts),
+    )
 
 
 def _select_sender(bot_self_id: str, bot_manager) -> Optional[Any]:

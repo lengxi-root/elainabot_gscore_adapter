@@ -248,6 +248,7 @@ def split_send_content(content: Optional[Iterable[Message]]) -> Dict[str, Any]:
         "reply_id": None,
         "markdown": "",
         "buttons": [],
+        "card": None,
         "template_markdown": {},
         "template_buttons": "",
         "ordered": [],
@@ -281,6 +282,8 @@ def split_send_content(content: Optional[Iterable[Message]]) -> Dict[str, Any]:
             result["ordered"].append(("text", str(item.data)))
         elif item.type == "buttons":
             result["buttons"] = item.data
+        elif item.type == "card":
+            result["card"] = item.data
         elif item.type == "template_markdown":
             result["template_markdown"] = item.data
             result["ordered"].append(("text", str(item.data)))
