@@ -1528,21 +1528,35 @@ async def _upload_image_to_hosting(image_bytes: bytes, *, event=None, sender=Non
         return None
 
     token_manager = _get_token_manager(event=event, sender=sender)
+    upload_any = getattr(hosting, "upload_any", None)
+    if callable(upload_any):
+        try:
+            url = await upload_any(
+                image_bytes, "gscore.png", token_manager=token_manager,
+                sender=sender if sender is not None else getattr(event, "sender", None),
+            )
+        except Exception as exc:
+            log.warning("图床上传失败: %s", exc)
+            return None
+        return url if isinstance(url, str) and url.startswith(("http://", "https://")) else None
+
+    # 兼容没有统一上传入口的旧框架，仅使用已注册的图床。
     status = hosting.status() if hasattr(hosting, "status") else {}
     uploaders = (
-        ("cos", lambda: hosting.upload_cos_url(image_bytes, "gscore.png")),
-        ("bilibili", lambda: hosting.upload_bilibili(image_bytes)),
-        ("qq_channel", lambda: hosting.upload_qq(image_bytes, token_manager)),
-        ("chatglm", lambda: hosting.upload_chatglm(image_bytes)),
-        ("ukaka", lambda: hosting.upload_ukaka(image_bytes)),
-        ("xingye", lambda: hosting.upload_xingye(image_bytes)),
-        ("nature", lambda: hosting.upload_nature(image_bytes)),
+        ("cos", "upload_cos_url", ("gscore.png",)),
+        ("bilibili", "upload_bilibili", ()),
+        ("qq_channel", "upload_qq", (token_manager,)),
+        ("chatglm", "upload_chatglm", ()),
+        ("ukaka", "upload_ukaka", ()),
+        ("xingye", "upload_xingye", ()),
+        ("nature", "upload_nature", ()),
     )
-    for name, fn in uploaders:
-        if status and not status.get(name):
+    for name, method, args in uploaders:
+        fn = getattr(hosting, method, None)
+        if not callable(fn) or (status and not status.get(name)):
             continue
         try:
-            result = await fn()
+            result = await fn(image_bytes, *args)
         except Exception as exc:
             log.warning("图床上传失败: provider=%s error=%s", name, exc)
             continue
